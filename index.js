@@ -567,12 +567,13 @@ async function manejarMensaje(message, value) {
 
 // ──────────────────────────────────────────────
 // Endpoints de administración
-// Si defines ADMIN_TOKEN, piden ?token=... (recomendado en producción)
+// Piden ?token=ADMIN_TOKEN; si no está definido, quedan cerradas
 // ──────────────────────────────────────────────
 function autorizado(req, res) {
   const token = process.env.ADMIN_TOKEN;
-  if (!token || req.query.token === token) return true;
-  res.sendStatus(401);
+  if (token && req.query.token === token) return true;
+  // Sin ADMIN_TOKEN quedan cerradas: /test-claude gasta saldo y /setup-webhook cambia Meta.
+  res.sendStatus(token ? 401 : 403);
   return false;
 }
 
@@ -756,6 +757,6 @@ app.listen(PORT, () => {
   console.log(`📡 Clientes configurados: ${Object.keys(CLIENTES).length} · modelo ${MODEL} · effort ${EFFORT}`);
   if (DRY_RUN) console.log("🧪 DRY_RUN activo: no se envía nada a WhatsApp");
   if (!process.env.APP_SECRET) console.warn("⚠️  Sin APP_SECRET: no se verifica que los webhooks vengan de Meta");
-  if (!process.env.ADMIN_TOKEN) console.warn("⚠️  Sin ADMIN_TOKEN: /setup-webhook y /test-claude quedan abiertos");
+  if (!process.env.ADMIN_TOKEN) console.warn("⚠️  Sin ADMIN_TOKEN: /setup-webhook, /test-claude y /admin quedan cerrados");
   if (!process.env.OWNER_PHONE) console.warn("⚠️  Sin OWNER_PHONE: los avisos de citas solo se verán en los logs");
 });
