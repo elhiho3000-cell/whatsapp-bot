@@ -37,7 +37,38 @@ app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } }));
 // Estado en memoria (se reinicia si se reinicia el servidor)
 // ──────────────────────────────────────────────
 const conversaciones = new Map(); // clave → { messages, ultimo }
-const pausas = new Map();         // clave → timestamp hasta cuándo el bot no contesta
+
+// Pausas (el bot no le contesta a un contacto porque lo atiende una persona).
+// Se guardan en DATA_DIR/pausas.json para que no se pierdan al reiniciar o desplegar.
+// Las de la página de demo ("demo:...") se quedan solo en memoria.
+class PausasPersistentes extends Map {
+  constructor(archivo) {
+    super();
+    this.archivo = archivo;
+    this.timer = null;
+    try {
+      const ahora = Date.now();
+      for (const [k, hasta] of Object.entries(JSON.parse(fs.readFileSync(archivo, "utf8")))) {
+        if (Number(hasta) > ahora) super.set(k, Number(hasta));
+      }
+    } catch { /* primera vez o archivo dañado: se empieza sin pausas */ }
+  }
+  set(k, v) { super.set(k, v); if (!k.startsWith("demo:")) this.guardar(); return this; }
+  delete(k) { const r = super.delete(k); if (r && !k.startsWith("demo:")) this.guardar(); return r; }
+  guardar() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      const datos = Object.fromEntries([...this].filter(([k]) => !k.startsWith("demo:")));
+      try {
+        fs.mkdirSync(path.dirname(this.archivo), { recursive: true });
+        fs.writeFileSync(this.archivo + ".tmp", JSON.stringify(datos));
+        fs.renameSync(this.archivo + ".tmp", this.archivo);
+      } catch (e) { console.error("No pude guardar las pausas:", e.message); }
+    }, 200);
+    this.timer.unref?.();
+  }
+}
+const pausas = new PausasPersistentes(path.join(DATA_DIR, "pausas.json")); // clave → hasta cuándo
 const vistos = new Map();         // message.id → timestamp (Meta a veces reenvía el mismo webhook)
 const buffers = new Map();        // clave → { textos, timer, ctx }
 const procesando = new Set();     // claves con una respuesta en curso
@@ -407,32 +438,45 @@ async function manejarComando(ctx, texto) {
 // ──────────────────────────────────────────────
 // WhatsApp Cloud API
 // ──────────────────────────────────────────────
-const graphHeaders = () => ({
-  Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
+// Cada cliente puede tener su propia clave de WhatsApp (su cuenta de Meta, su forma de pago):
+// en clientes.js pon tokenEnv: "WA_TOKEN_NOMBRE" y define esa variable en Railway.
+// Sin tokenEnv se usa WHATSAPP_TOKEN.
+function tokenDe(phoneNumberId) {
+  const env = CLIENTES[phoneNumberId]?.tokenEnv;
+  return (env && process.env[env]) || process.env.WHATSAPP_TOKEN;
+}
+const graphHeaders = (phoneNumberId) => ({
+  Authorization: `Bearer ${tokenDe(phoneNumberId)}`,
   "Content-Type": "application/json",
 });
+
+async function enviarAGraph(phoneNumberId, cuerpo, timeout = 15000) {
+  return axios.post(
+    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
+    { messaging_product: "whatsapp", ...cuerpo },
+    { headers: graphHeaders(phoneNumberId), timeout }
+  );
+}
 
 async function enviarMensaje(phoneNumberId, destinatario, texto) {
   if (DRY_RUN) {
     console.log(`📤 [DRY_RUN] ${phoneNumberId} → ${destinatario}: ${texto}`);
     return;
   }
-  await axios.post(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
-    { messaging_product: "whatsapp", to: destinatario, type: "text", text: { body: texto } },
-    { headers: graphHeaders(), timeout: 15000 }
-  );
+  await enviarAGraph(phoneNumberId, { to: destinatario, type: "text", text: { body: texto } });
 }
 
 async function marcarLeido(phoneNumberId, messageId) {
   if (DRY_RUN) return;
-  await axios.post(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
-    { messaging_product: "whatsapp", status: "read", message_id: messageId },
-    { headers: graphHeaders(), timeout: 10000 }
-  ).catch(() => {}); // no es crítico
+  await enviarAGraph(phoneNumberId, { status: "read", message_id: messageId }, 10000).catch(() => {}); // no es crítico
 }
 
+// WhatsApp solo deja mandar texto libre si la persona escribió en las últimas 24 h.
+// Para que los avisos lleguen siempre, se puede aprobar en Meta una plantilla de
+// categoría "utility" con UNA variable en el cuerpo, por ejemplo:
+//   "Aviso de tu asistente de WhatsApp: {{1}}"
+// y poner su nombre en PLANTILLA_AVISO (o plantillaAviso en el cliente).
+const VENTANA_CERRADA = new Set([131047, 131026]); // re-engagement / fuera de la ventana de 24 h
 async function avisarDueno(ctx, texto) {
   const dueno = normalizarNumero(ctx.cliente.notificarA);
   if (!dueno) {
@@ -441,10 +485,31 @@ async function avisarDueno(ctx, texto) {
   }
   try {
     await enviarMensaje(ctx.phoneId, dueno, texto);
+    return;
   } catch (err) {
-    // Fuera de la ventana de 24h WhatsApp no deja mandar texto libre:
-    // el dueño debe escribirle al bot de vez en cuando (ej. "#citas").
-    console.error(`❌ No se pudo avisar al dueño (${dueno}):`, JSON.stringify(err.response?.data?.error || err.message));
+    const error = err.response?.data?.error;
+    const plantilla = ctx.cliente.plantillaAviso || process.env.PLANTILLA_AVISO;
+    if (!plantilla || !VENTANA_CERRADA.has(error?.code)) {
+      console.error(`❌ No se pudo avisar al dueño (${dueno}):`, JSON.stringify(error || err.message),
+        plantilla ? "" : "— define PLANTILLA_AVISO para avisar fuera de la ventana de 24 h");
+      return;
+    }
+  }
+  // Fuera de la ventana: se manda con la plantilla aprobada. Meta no acepta saltos de
+  // línea ni más de 4 espacios seguidos en las variables, y las limita a 1024 caracteres.
+  const variable = texto.replace(/\s*\n+\s*/g, " · ").replace(/\s{4,}/g, "   ").slice(0, 1000);
+  try {
+    await enviarAGraph(ctx.phoneId, {
+      to: dueno, type: "template",
+      template: {
+        name: ctx.cliente.plantillaAviso || process.env.PLANTILLA_AVISO,
+        language: { code: process.env.PLANTILLA_IDIOMA || "es_MX" },
+        components: [{ type: "body", parameters: [{ type: "text", text: variable }] }],
+      },
+    });
+    console.log(`📨 [${ctx.cliente.nombre}] Aviso al dueño enviado con plantilla (fuera de la ventana de 24 h).`);
+  } catch (err) {
+    console.error(`❌ Tampoco se pudo avisar con plantilla (${dueno}):`, JSON.stringify(err.response?.data?.error || err.message));
   }
 }
 
@@ -506,6 +571,13 @@ app.post("/webhook", (req, res) => {
   for (const entry of body.entry || []) {
     for (const change of entry.changes || []) {
       const value = change.value;
+      // Coexistencia (el número sigue en la app WhatsApp Business del dueño):
+      // cuando el dueño le contesta a alguien desde su celular, Meta manda un "eco".
+      // Entonces el bot se hace a un lado con ese contacto, igual que con #pausa.
+      if (change.field === "smb_message_echoes") {
+        for (const eco of value?.message_echoes || []) pausarPorEco(eco, value);
+        continue;
+      }
       for (const message of value?.messages || []) {
         manejarMensaje(message, value).catch((e) =>
           console.error("❌ Error al procesar mensaje:", e.message)
@@ -514,6 +586,19 @@ app.post("/webhook", (req, res) => {
     }
   }
 });
+
+function pausarPorEco(eco, value) {
+  const phoneNumberId = value?.metadata?.phone_number_id;
+  const cliente = CLIENTES[phoneNumberId];
+  const contacto = normalizarNumero(eco?.to);
+  if (!cliente || !contacto || contacto === normalizarNumero(cliente.notificarA)) return;
+  if (eco.id && vistos.has(eco.id)) return;
+  if (eco.id) vistos.set(eco.id, Date.now());
+  const clave = claveDe(phoneNumberId, contacto);
+  const yaEstaba = pausas.has(clave) && Date.now() < pausas.get(clave);
+  pausas.set(clave, Date.now() + PAUSA_HUMANO_HORAS * 60 * 60 * 1000);
+  if (!yaEstaba) console.log(`🙋 [${cliente.nombre}] El dueño le contestó a +${contacto} desde su app: el bot se pausa ${PAUSA_HUMANO_HORAS} h con ese contacto.`);
+}
 
 async function manejarMensaje(message, value) {
   if (vistos.has(message.id)) return; // duplicado
@@ -590,18 +675,23 @@ app.get("/admin/registros", (req, res) => {
 });
 
 // Suscribir un número a los webhooks: GET /setup-webhook?phone_number_id=XXXX
+// La suscripción es de la cuenta de WhatsApp Business (WABA), no del número:
+// GET /setup-webhook?waba_id=XXXX&phone_number_id=YYYY&token=...
+// (phone_number_id solo sirve para escoger la clave del cliente si tiene tokenEnv)
 app.get("/setup-webhook", async (req, res) => {
   if (!autorizado(req, res)) return;
+  const wabaId = req.query.waba_id || process.env.WABA_ID;
   const phoneNumberId = req.query.phone_number_id || process.env.PHONE_NUMBER_ID;
+  if (!wabaId) return res.status(400).json({ ok: false, error: "Falta waba_id (el ID de la cuenta de WhatsApp Business, no el del número)" });
   try {
     const r = await axios.post(
-      `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/subscribed_apps`,
+      `https://graph.facebook.com/${GRAPH_VERSION}/${wabaId}/subscribed_apps`,
       {},
-      { headers: graphHeaders() }
+      { headers: graphHeaders(phoneNumberId) }
     );
-    res.json({ ok: true, phoneNumberId, resultado: r.data });
+    res.json({ ok: true, wabaId, resultado: r.data });
   } catch (err) {
-    res.json({ ok: false, phoneNumberId, error: err.message, detalle: err.response?.data });
+    res.json({ ok: false, wabaId, error: err.message, detalle: err.response?.data });
   }
 });
 

@@ -9,6 +9,13 @@
 // notificarA: número (con lada, sin "+") del dueño. Ahí llegan los avisos
 //             de citas nuevas, prospectos y pacientes que piden un humano.
 //             Desde ese número el dueño puede mandar comandos (#ayuda).
+//
+// Opcionales para clientes reales:
+//   tokenEnv: "WA_TOKEN_CLINICA_X"  nombre de la variable de Railway con la clave de
+//             WhatsApp de ESE cliente (su propia cuenta de Meta y forma de pago).
+//             Sin esto se usa WHATSAPP_TOKEN.
+//   plantillaAviso: "aviso_dueno"  plantilla aprobada en Meta para avisarle al dueño
+//             cuando pasaron más de 24 h desde su último mensaje (si no, PLANTILLA_AVISO).
 // ──────────────────────────────────────────────
 
 const CLIENTES = {
